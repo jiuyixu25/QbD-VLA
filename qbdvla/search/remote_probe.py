@@ -3,8 +3,8 @@
 X-VLA's simulator environment hangs when a second LIBERO task environment is
 built inside one process (a MuJoCo/EGL context leak specific to that stack),
 so the in-process ``run_block`` of :mod:`.probe` cannot run its 10-task
-blocks. This module keeps the model — and therefore weight mutation, the
-vault and the activation hooks — in the search process, exposes it through
+blocks. This module keeps the model - and therefore weight mutation, the
+vault and the activation hooks - in the search process, exposes it through
 the package's policy server (:mod:`qbdvla.remote`) on a background thread, and drives each
 task's episode with a short-lived client process (``qbdvla run --model remote``),
 one task per process, the same harness as the full X-VLA
@@ -78,17 +78,25 @@ def make_remote_run_block(
     episodes_from: int,
     env: dict[str, str] | None = None,
     per_task_timeout_s: int = 900,
+    instruction_modes=None,
+    modes_objective: str = "floors",
 ):
-    """Return ``run_block(cfg, block_idx) -> successes`` (out of ``n_tasks``)."""
+    """Return ``run_block(cfg, block_idx) -> successes`` (out of ``n_tasks``).
+
+    ``instruction_modes`` scores the block once per instruction mode (passed to the client
+    as ``--bench-kwargs instruction_mode=...``) and returns the minimum; see
+    :func:`.probe.make_run_block`.
+    """
     base_env = dict(os.environ)
     base_env.update(env or {})
     scratch = Path(tempfile.mkdtemp(prefix="qbd-remote-probe-"))
+    modes = tuple(instruction_modes) if instruction_modes else (None,)
 
-    def run_tasks(block_idx: int) -> int:
+    def run_mode(block_idx: int, mode):
         ep = episodes_from + block_idx
         successes = 0
         for task in range(n_tasks):
-            out = scratch / f"b{block_idx}-t{task}.jsonl"
+            out = scratch / f"b{block_idx}-t{task}-{mode or 'orig'}.jsonl"
             out.unlink(missing_ok=True)
             cmd = [client_python, "-m", "qbdvla.cli", "run",
                    "--model", "remote", "--model-kwargs", f"url=http://127.0.0.1:{port}",
@@ -97,6 +105,8 @@ def make_remote_run_block(
                    "--episodes", str(ep + 1), "--episodes-from", str(ep),
                    "--tasks", str(task), "--max-steps", str(horizon),
                    "--no-resume", "--out", str(out)]
+            if mode is not None:
+                cmd += ["--bench-kwargs", f"instruction_mode={mode}"]
             try:
                 subprocess.run(cmd, env=base_env, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=per_task_timeout_s, check=False)
@@ -113,11 +123,16 @@ def make_remote_run_block(
         vault.restore()
         space.apply(cfg)
         try:
-            successes = run_tasks(block_idx)
+            per_mode = {mode: run_mode(block_idx, mode) for mode in modes}
         finally:
             vault.restore()
-        log.info("remote block %d %-48s -> %d/%d (%.0fs)", block_idx, cfg.pretty()[:48],
-                 successes, n_tasks, time.time() - t0)
+        successes = min(per_mode.values())
+        detail = "" if modes == (None,) else (" per mode " if modes_objective == "floors" else " min of ") + \
+            " ".join(f"{m}={v}" for m, v in per_mode.items())
+        log.info("remote block %d %-48s -> %d/%d%s (%.0fs)", block_idx, cfg.pretty()[:48],
+                 successes, n_tasks, detail, time.time() - t0)
+        if modes != (None,) and modes_objective == "floors":
+            return {m: v for m, v in per_mode.items()}
         return successes
 
     return run_block

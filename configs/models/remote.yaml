@@ -5,5 +5,5 @@ adapter_kwargs:
   url: http://127.0.0.1:8010
   timeout: 600
 notes: |
-  qbdvla serve --model xvla --benchmark simpler --config '<group levels>' --port 8010       # policy environment
-  qbdvla run   --model remote --model-kwargs url=http://127.0.0.1:8010 --benchmark simpler --suite google_robot_va   # simulator environment
+  qbdvla serve --model xvla --benchmark libero --config '<group levels>' --port 8010       # policy environment
+  qbdvla run   --model remote --model-kwargs url=http://127.0.0.1:8010 --benchmark libero --suite libero_spatial   # simulator environment

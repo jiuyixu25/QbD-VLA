@@ -2,9 +2,8 @@
 
 Probe episodes use init-state indices *disjoint* from the full-protocol
 evaluation episodes (which use indices 0..19), so the search can never overfit
-the states it is finally judged on. Horizon is enforced with the runner's
-``max_steps_override``; per VLAQuantBench's horizon analysis this changes
-magnitudes, not orderings. Block ``i`` uses init-state index
+the states it is finally judged on. The shortened horizon is enforced with the
+runner's ``max_steps_override``. Block ``i`` uses init-state index
 ``episodes_from + i`` on all tasks, so every configuration is scored on the
 same episodes (paired comparisons, lower variance).
 """
@@ -70,25 +69,62 @@ def make_run_block(
     *,
     episodes_from: int = 20,
     tasks=None,
+    instruction_modes=None,
+    modes_objective: str = "floors",
 ):
-    """Return ``run_block(cfg, block_idx) -> successes`` (out of #probe tasks)."""
+    """Return ``run_block(cfg, block_idx) -> successes`` (out of #probe tasks).
+
+    ``instruction_modes`` (e.g. ``("original", "paraphrase")``) scores every block once per
+    instruction mode of the runner. With ``modes_objective="floors"`` the block returns one
+    count per mode and the search holds every mode to its own relative floor (the official
+    instruction keeps exactly the floor of a success-only search); with ``"min"`` it returns
+    the minimum count, the earlier objective, which also lowers the official-instruction
+    floor. The default (``None``) is the runner's own mode, i.e. the official instructions.
+    """
+    modes = tuple(instruction_modes) if instruction_modes else None
+    task_ids = None if tasks is None else [t.task_id for t in tasks]
+
+    def tasks_for_mode(mode):
+        runner.instruction_mode = mode
+        all_tasks = runner.tasks()
+        return all_tasks if task_ids is None else [t for t in all_tasks if t.task_id in task_ids]
+
+    def run_once(block_idx: int, block_tasks):
+        summary = runner.run(
+            adapter, None,
+            tasks=block_tasks,
+            episodes=range(episodes_from + block_idx, episodes_from + block_idx + 1),
+            log_every=1000,
+        )
+        n = int(summary["success_rate"]["n"])
+        return int(round(summary["success_rate"]["point"] * n)), n
 
     def run_block(cfg: Config, block_idx: int) -> int:
         t0 = time.time()
         vault.restore()
         space.apply(cfg)
         try:
-            summary = runner.run(
-                adapter, None,
-                tasks=tasks,
-                episodes=range(episodes_from + block_idx, episodes_from + block_idx + 1),
-                log_every=1000,
-            )
-            n = int(summary["success_rate"]["n"])
-            succ = int(round(summary["success_rate"]["point"] * n))
+            if modes is None:
+                succ, n = run_once(block_idx, tasks)
+                detail = ""
+            else:
+                saved = getattr(runner, "instruction_mode", "original")
+                per_mode = {}
+                try:
+                    for mode in modes:
+                        per_mode[mode] = run_once(block_idx, tasks_for_mode(mode))
+                finally:
+                    runner.instruction_mode = saved
+                succ = min(v[0] for v in per_mode.values())
+                n = per_mode[modes[0]][1]
+                detail = (" per mode " if modes_objective == "floors" else " min of ") + \
+                    " ".join(f"{m}={v[0]}" for m, v in per_mode.items())
         finally:
             vault.restore()
-        log.info("block %d %-52s -> %d/%d (%.0fs)", block_idx, cfg.pretty()[:52], succ, n, time.time() - t0)
+        log.info("block %d %-52s -> %d/%d%s (%.0fs)",
+                 block_idx, cfg.pretty()[:52], succ, n, detail, time.time() - t0)
+        if modes is not None and modes_objective == "floors":
+            return {m: v[0] for m, v in per_mode.items()}
         return succ
 
     return run_block

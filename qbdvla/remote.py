@@ -1,14 +1,13 @@
 """Policy server / client so that a model and a simulator can live in different
-environments (the X-VLA deployment pattern, and the only option for CALVIN's
-Python-3.8 stack).
+environments or processes (the X-VLA deployment pattern).
 
 Server (model environment)::
 
-    qbdvla serve --model xvla --benchmark libero --preset W4A6 --scope e2e --port 8010
+    qbdvla serve --model xvla --benchmark libero --preset W4 --scope e2e --port 8010
 
 Client (simulator environment)::
 
-    qbdvla run --model remote --model-kwargs url=http://127.0.0.1:8010 --benchmark libero --suite libero_spatial --preset W4A6
+    qbdvla run --model remote --model-kwargs url=http://127.0.0.1:8010 --benchmark libero --suite libero_spatial --preset W4
 
 Quantization is applied on the server; the client adapter mirrors the served
 adapter's protocol attributes (``libero_max_steps`` ...) so runners behave
@@ -182,7 +181,7 @@ class RemoteAdapter(VLAAdapter):
     """Client-side stand-in for an adapter served by ``qbdvla serve``."""
 
     name: ClassVar[str] = "remote"
-    supported_benchmarks: ClassVar[tuple[str, ...]] = ("libero", "simpler")
+    supported_benchmarks: ClassVar[tuple[str, ...]] = ("libero", "simpler", "calvin", "vlabench")
 
     def __init__(self, checkpoint: str = "remote", *, device="cpu", dtype=None, seed: int = 0, **kwargs: Any):
         super().__init__(checkpoint, device="cpu", dtype="fp32", seed=seed, **kwargs)

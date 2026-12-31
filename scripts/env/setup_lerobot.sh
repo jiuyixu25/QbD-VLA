@@ -15,4 +15,4 @@ from lerobot.policies.pi05.modeling_pi05 import PI05Policy   # noqa: F401
 from lerobot.policies.factory import make_pre_post_processors  # noqa: F401
 print(f"OK lerobot {lerobot.__version__} | torch {torch.__version__}")
 PY
-echo "done: MUJOCO_GL=egl qbdvla run --model pi05 --benchmark libero --suite libero_spatial --preset W4A8"
+echo "done: MUJOCO_GL=egl qbdvla run --model pi05 --benchmark libero --suite libero_spatial --preset W4 --episodes 20"

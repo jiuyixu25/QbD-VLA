@@ -1,12 +1,12 @@
 #!/usr/bin/env python
-"""Full-protocol verification of a searched mixed-precision configuration.
+"""Evaluation of one mixed-precision configuration under the official protocol.
 
-Applies a QbD-VLA config (from result.json's path/frontier or an inline JSON
-mapping) and runs the official evaluation (episodes 0..N-1, full horizon),
-writing a normal results JSONL whose header records the config.
+Applies a group-level configuration (``selected.levels`` of a result.json, or any JSON mapping of groups to levels)
+and runs the official evaluation (initial states 0..N-1, full horizon). The output is a results JSONL whose header
+records the configuration.
 
     python scripts/verify_config.py --model pi05 --suite libero_spatial \
-        --config '{"ve":"W4A6","llm":"W4A6",...}' --episodes 20 --out results/...jsonl
+        --config '{"ve":"W3","llm":"W3",...}' --episodes 20 --out results/...jsonl
 """
 from __future__ import annotations
 
@@ -38,14 +38,16 @@ def main() -> None:
     ap.add_argument("--episodes-from", type=int, default=0)
     ap.add_argument("--out", required=True)
     ap.add_argument("--runner-kwargs", nargs="*", metavar="K=V", help="runner options, e.g. camera_size=256")
-    ap.add_argument("--groups", choices=("fine", "coarse"), default="fine")
+    ap.add_argument("--groups", choices=("fine", "coarse", "full"), default="fine")
     ap.add_argument("--tasks", default=None, help="comma-separated task ids (default: all); one task per process is the X-VLA harness")
-    ap.add_argument("--act-calib", nargs="*", metavar="COMP", default=None, help="verify on the calibrated lattice (same flags as `qbdvla run`)")
+    ap.add_argument("--act-calib", nargs="*", metavar="COMP", default=None, help="calibrated quantizer (same flags as `qbdvla run`)")
     ap.add_argument("--act-calib-alpha", type=float, default=0.5)
     ap.add_argument("--act-calib-quantile", type=float, default=0.999)
     ap.add_argument("--act-calib-from", type=int, default=20)
     ap.add_argument("--act-calib-episodes", type=int, default=2)
     ap.add_argument("--act-calib-tasks", type=int, default=1)
+    from qbdvla.cli import _add_rotation_flags, _rotation_bank
+    _add_rotation_flags(ap)
     args = ap.parse_args()
 
     levels = json.loads(args.config)
@@ -57,11 +59,13 @@ def main() -> None:
     if hasattr(runner, "configure_for"):
         runner.configure_for(adapter)
 
-    from qbdvla.search.space import coarse_groups
-    space = SearchSpace(adapter.component_map(), coarse_groups(args.model) if args.groups == "coarse" else MODEL_GROUPS[args.model])
+    from qbdvla.search.space import coarse_groups, full_groups
+    space = SearchSpace(adapter.component_map(), coarse_groups(args.model) if args.groups == "coarse"
+                        else full_groups(args.model) if args.groups == "full" else MODEL_GROUPS[args.model])
     if args.act_calib:
         from qbdvla.cli import _collect_act_calib
         space.act_calib = _collect_act_calib(adapter, runner, args)
+    space.rotation = _rotation_bank(args)
     known = {g.name for g in space.groups}
     cfg = Config({g.name: levels.get(g.name, "BASELINE") for g in space.groups})
     unknown = set(levels) - known
@@ -69,6 +73,13 @@ def main() -> None:
         raise SystemExit(f"unknown groups in --config: {unknown}; known: {sorted(known)}")
     applied = space.apply(cfg)
     budget = space.budget(cfg)
+    # the temporaries of the rounding would stay in the allocator's cache for the life of the process; the GPU is
+    # shared with other jobs, so they are returned before the rollouts (no effect on any value or on the peaks)
+    import gc
+    import torch
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     header = RunHeader(
         model=args.model, checkpoint=adapter.checkpoint, benchmark=args.benchmark,
@@ -78,7 +89,8 @@ def main() -> None:
         quantize_lm_head=False, include_conv=False,
         quant_report={g: {"layers": n} for g, n in applied.items()},
         extra={"qbd_config": cfg.levels, "budget": budget, "runner_options": rk,
-               "act_calib": (getattr(args, "_act_calib_provenance", None) if args.act_calib else None)},
+               "act_calib": (getattr(args, "_act_calib_provenance", None) if args.act_calib else None),
+               **({"rotation": space.rotation.describe()} if space.rotation is not None else {})},
     )
     with RunWriter(Path(args.out), header, resume=True) as writer:
         kw = {}

@@ -89,7 +89,7 @@ class _LeRobotPiAdapter(VLAAdapter):
             cfg.num_inference_steps = int(self.options["num_inference_steps"])
         # Replan every 10 env steps, overriding the checkpoint's saved n_action_steps
         # (50). Executing the full 50-step chunk open-loop is a known ~10-25-point
-        # LIBERO regression and not the protocol the reported numbers use — with 10,
+        # LIBERO regression and not the protocol the reported numbers use - with 10,
         # the community reproduces pi0.5's published scores
         # (huggingface/lerobot#2114; also the documented eval command's setting).
         cfg.n_action_steps = int(self.options.get("n_action_steps", 10))
@@ -133,7 +133,7 @@ class _LeRobotPiAdapter(VLAAdapter):
         return cm
 
     def llm_causal_lm(self):
-        return None  # PiGemmaModel is not a *ForCausalLM; LLM PTQ methods are evaluated on OpenVLA
+        return None  # PiGemmaModel is not a *ForCausalLM
 
     # ------------------------------------------------------------------ #
     def reset(self, task: TaskSpec) -> None:
@@ -148,6 +148,10 @@ class _LeRobotPiAdapter(VLAAdapter):
             # Re-plan from the measured state every `fr3_chunk` rows (the X-VLA deployment uses the same 8).
             chunk = int(task.extra.get("fr3_chunk", self.options.get("fr3_chunk", 8)))
             self.policy.config.n_action_steps = max(1, min(chunk, int(self.policy.config.chunk_size)))
+            if self.policy._action_queue.maxlen != self.policy.config.n_action_steps:
+                # policy.reset() above sized the action queue from the n_action_steps of before this call. A queue shorter
+                # than the rows to execute silently keeps only the LAST rows of every plan, so size it again.
+                self.policy.reset()
             log.info("fr3: n_action_steps=%d (chunk_size %d)", self.policy.config.n_action_steps, self.policy.config.chunk_size)
 
     def _batch(self, obs: Observation) -> dict[str, Any]:

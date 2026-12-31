@@ -4,10 +4,9 @@ Everything here is *simulated* quantization: tensors are mapped to a
 ``b``-bit integer grid and immediately dequantized back to floating point, so
 the result has at most ``2**b`` distinct values per scale group but keeps the
 original dtype. This is the standard way to study the *accuracy* effect of
-PTQ independently of kernel availability (see ``qbdvla.methods`` for
-real-kernel execution).
+PTQ independently of kernel availability.
 
-Conventions (identical to the paper's Appendix A):
+Conventions (Appendix B of the paper):
 
 * symmetric grid:  ``q_min = -2**(b-1)``, ``q_max = 2**(b-1) - 1``,
   ``s = max|x| / q_max``, zero-point ``z = 0``.

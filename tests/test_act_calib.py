@@ -82,7 +82,7 @@ def test_quantile_observer_runs_on_the_input_device_and_survives_large_batches()
 
 def test_cache_key_covers_every_input_that_changes_the_statistics():
     """Two collections that roll out different init states, seeds, or code must never share a
-    cache entry; the 2026-08 key covered only (model, checkpoint, suite, components, episodes)."""
+    cache entry."""
     from qbdvla.quant.act_calib import cache_path
 
     base = cache_path("pi05", "ckpt", "libero_spatial", ["ah"], 2, episodes_from=20, tasks=1, seed=0, commit="abc")

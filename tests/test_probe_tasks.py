@@ -46,3 +46,60 @@ def test_respects_episodes_from_offset():
     assert len(picked) == 20
     with pytest.raises(ValueError, match="no task"):
         select_probe_tasks(r, 5, blocks=3, episodes_from=100)
+
+
+def test_run_block_takes_minimum_over_instruction_modes():
+    """A grounding-aware probe block scores every instruction mode and keeps the worst."""
+    from qbdvla.search.probe import make_run_block
+
+    class Runner:
+        instruction_mode = "original"
+
+        def tasks(self):
+            return [TaskSpec(benchmark="f", suite="fake", task_id=i, task_name=f"t{i}", instruction=self.instruction_mode,
+                             max_steps=10, extra={}) for i in range(4)]
+
+        def run(self, adapter, writer, *, tasks, episodes, log_every):
+            tasks = tasks or self.tasks()
+            succ = {"original": 4, "paraphrase": 1}[tasks[0].instruction]
+            return {"success_rate": {"point": succ / len(tasks), "n": len(tasks)}}
+
+    class Space:
+        def apply(self, cfg): pass
+
+    class Vault:
+        def restore(self): pass
+
+    class Cfg:
+        def pretty(self): return "cfg"
+
+    runner = Runner()
+    plain = make_run_block(None, runner, Space(), Vault(), episodes_from=20)
+    assert plain(Cfg(), 0) == 4
+    ground = make_run_block(None, runner, Space(), Vault(), episodes_from=20, instruction_modes=("original", "paraphrase"),
+                            modes_objective="min")
+    assert ground(Cfg(), 0) == 1
+    assert runner.instruction_mode == "original"  # restored after the block
+    subset = make_run_block(None, runner, Space(), Vault(), episodes_from=20, tasks=runner.tasks()[:2],
+                            instruction_modes=("original", "paraphrase"), modes_objective="min")
+    assert subset(Cfg(), 0) == 1
+    # default objective: one count per mode, so the search can hold each mode to its own floor
+    floors = make_run_block(None, runner, Space(), Vault(), episodes_from=20, instruction_modes=("original", "paraphrase"))
+    assert floors(Cfg(), 0) == {"original": 4, "paraphrase": 1}
+
+
+def test_libero_cf_suites_list_tasks_from_the_checkout():
+    import pytest
+    from qbdvla.benchmarks.libero import CF_SUITES, cf_root, _CFSuite, LiberoRunner
+
+    if not cf_root().is_dir():
+        pytest.skip("LIBERO-CF checkout missing")
+    assert set(CF_SUITES) <= set(LiberoRunner.suites())
+    s = _CFSuite("libero_cf_spatial")
+    assert s.n_tasks == 15 and s.get_task(0).language.lower().startswith("pick")
+    assert _CFSuite("libero_cf_object").n_tasks == 10
+    r = LiberoRunner("libero_cf_object", episodes_per_task=2)
+    tasks = r.tasks()
+    assert len(tasks) == 10 and tasks[0].max_steps == r.max_steps(280)   # base suite horizon (libero_object)
+    conds = r._cf_conditions(tasks[0])
+    assert conds and all(len(c) == 3 for c in conds)

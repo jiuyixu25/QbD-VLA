@@ -1,4 +1,4 @@
-"""Named quantization presets (the paper's Table 7) and a small spec grammar.
+"""Named quantization presets and a small spec grammar.
 
 Preset grammar (case-insensitive)::
 
@@ -7,7 +7,7 @@ Preset grammar (case-insensitive)::
 Examples: ``W4`` ``W3`` ``W8`` ``W4A8`` ``W4A4`` ``W8A8`` ``W2`` ``W3G64``
 ``W4A8SYM`` ``W16`` (= baseline, no-op).
 
-Defaults when the modifiers are omitted follow the benchmark protocol:
+Defaults when the modifiers are omitted:
 
 ==========  =====================================  =====================
 weights     bits <= 4                              per-group g=128, asymmetric
@@ -26,7 +26,7 @@ from .fake_quant import ActQuantSpec, WeightQuantSpec
 __all__ = ["QuantSpec", "parse_spec", "PRESETS", "BASELINE", "DEFAULT_GROUP_SIZE"]
 
 DEFAULT_GROUP_SIZE = 128
-_LOW_BIT_THRESHOLD = 4  # <= 4 bits -> per-group asymmetric (Table 7)
+_LOW_BIT_THRESHOLD = 4  # <= 4 bits -> per-group asymmetric
 
 _PATTERN = re.compile(
     r"^W(?P<w>\d{1,2})(?:G(?P<g>\d+))?(?:A(?P<a>\d{1,2}))?(?P<sym>SYM|ASYM)?$",

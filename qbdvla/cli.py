@@ -1,11 +1,10 @@
 """``qbdvla`` command line.
 
-    qbdvla search    --model pi05 --benchmark libero --suite libero_spatial --tau 0.75 --probe-horizon 120 --out search/pi05-spatial
+    qbdvla search    --model pi05 --benchmark libero --suite libero_spatial --levels BASELINE W8 W4 W3 --out search/pi05-w
     qbdvla run       --model pi05 --benchmark libero --suite libero_spatial --preset W4A6 --scope e2e --episodes 20
-    qbdvla baselines --model pi05 --benchmark libero --suite libero_spatial --target-sum 9.74 --out search/pi05-spatial-baselines
-    qbdvla inspect   --model pi05 [--list-layers]
     qbdvla serve     --model xvla --benchmark libero --preset W4A6 --port 8010
-    qbdvla summarize results/ [--format md|latex|csv|json] [--ci]
+    qbdvla inspect   --model pi05 [--list-layers]
+    qbdvla summarize results/ [--format md|latex|csv|json]
     qbdvla presets
 """
 
@@ -16,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +54,9 @@ def resolve_checkpoint(model: str, checkpoint: str | None, benchmark: str, suite
     if isinstance(bench, dict):
         if suite in bench:
             return bench[suite]
+        from .benchmarks.libero import CF_SUITES
+        if suite in CF_SUITES and CF_SUITES[suite] in bench:   # LIBERO-CF suites use the base suite's checkpoint
+            return bench[CF_SUITES[suite]]
         if "default" in bench:
             return bench["default"]
     elif isinstance(bench, str):
@@ -83,13 +86,12 @@ def build_adapter(args) -> Any:
     return adapter
 
 
-
 def _collect_act_calib(adapter, runner, args) -> dict:
     """Run calibration episodes with the un-quantized policy and build per-layer
     smoothing/clip vectors for the components named in ``--act-calib``.
 
-    Statistics are cached per (model, checkpoint, suite, components, episodes);
-    the six cells of the calibration experiment share one collection run.
+    Statistics are cached per (model, checkpoint, suite, components, episodes),
+    so runs with the same key share one collection run.
     """
     import torch
 
@@ -140,7 +142,47 @@ def _collect_act_calib(adapter, runner, args) -> dict:
     return bank
 
 
-def apply_quantization(adapter, args, act_calib: dict | None = None) -> dict[str, Any]:
+def _release_cached_gpu_memory() -> None:
+    """Return the cached blocks of the allocator to the GPU. The temporaries of the rounding would otherwise stay
+    in the cache for the life of the process, and the GPU is shared with other jobs. No effect on any value, nor on
+    the recorded peaks (those are of allocated memory)."""
+    import gc
+
+    gc.collect()
+    torch = sys.modules.get("torch")          # a client process that never loaded torch has nothing to return
+    if torch is not None and torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+
+
+def _rotation_bank(args):
+    """The rotation of ``--rotate`` (``None`` without the flag): see ``qbdvla.quant.rotation``."""
+    if not getattr(args, "rotate", False):
+        return None
+    from .quant.rotation import RotationBank
+
+    return RotationBank(block=args.rotate_block, rounds=args.rotate_rounds, seed=args.rotate_seed,
+                        act_clip=args.rotate_clip, per_layer=args.rotate_per_layer,
+                        weight_only_levels=args.rotate_weight_only_levels)
+
+
+def _add_rotation_flags(sp) -> None:
+    sp.add_argument("--rotate", action="store_true",
+                    help="round every linear layer whose input is quantized in a rotated basis (random "
+                         "block-Hadamard rotation of the input, folded into the weight; no calibration data)")
+    sp.add_argument("--rotate-weight-only-levels", action="store_true",
+                    help="rotate the layers of weight-only levels as well (default: they keep the original basis)")
+    sp.add_argument("--rotate-block", type=int, default=64, help="Hadamard block size (power of two, default 64)")
+    sp.add_argument("--rotate-rounds", type=int, default=2, help="permutation + sign + Hadamard rounds (default 2)")
+    sp.add_argument("--rotate-seed", type=int, default=0, help="seed of the permutations and signs (default 0)")
+    sp.add_argument("--rotate-clip", type=float, default=1.0,
+                    help="range of the per-token input grid of a rotated layer as a fraction of the token's largest "
+                         "rotated magnitude (default 1.0: the grid of the plain quantizer)")
+    sp.add_argument("--rotate-per-layer", action="store_true",
+                    help="draw an independent rotation for every layer (default: one rotation per input width, "
+                         "shared by the layers that read the same tensor)")
+
+
+def apply_quantization(adapter, args, act_calib: dict | None = None, rotation=None) -> dict[str, Any]:
     if getattr(adapter, "name", "") == "remote":
         # quantization lives on the server; record what it reports
         return {"remote": adapter.url, **adapter.info.get("quant_report", {})}
@@ -164,6 +206,7 @@ def apply_quantization(adapter, args, act_calib: dict | None = None) -> dict[str
             cmap, spec, scope=args.scope, include_conv=args.include_conv,
             quantize_lm_head=args.quantize_lm_head, compute_error=args.report_error,
             act_calib=act_calib,
+            **({"rotation": rotation} if rotation is not None else {}),
         )
         out = {c: {"layers": r.n_layers, "params": r.n_params, "mean_rel_mse": r.mean_rel_mse()} for c, r in reports.items()}
         if act_calib:
@@ -171,6 +214,10 @@ def apply_quantization(adapter, args, act_calib: dict | None = None) -> dict[str
                 out[c]["calibrated_layers"] = sum(1 for l in r.layers if l.act_calibrated)
             out["act_calib"] = getattr(args, "_act_calib_provenance", None) or {
                 "components": list(args.act_calib), "episodes": getattr(args, "act_calib_episodes", None)}
+        if rotation is not None:
+            for c, r in reports.items():
+                out[c]["rotated_layers"] = sum(1 for l in r.layers if l.rotated)
+            out["rotation"] = rotation.describe()
         return out
     raise SystemExit(f"unknown method {method!r}: this package implements round-to-nearest quantization ('rtn') only")
 
@@ -220,7 +267,11 @@ def cmd_run(args: argparse.Namespace) -> None:
     act_calib = None
     if getattr(args, "act_calib", None):
         act_calib = _collect_act_calib(adapter, runner, args)
-    quant_report = apply_quantization(adapter, args, act_calib=act_calib)
+    rotation = _rotation_bank(args)
+    if rotation is not None and (args.method or "rtn").lower() != "rtn":
+        raise SystemExit("--rotate applies to --method rtn only")
+    quant_report = apply_quantization(adapter, args, act_calib=act_calib, rotation=rotation)
+    _release_cached_gpu_memory()
     model_name = getattr(adapter, "served_name", None) if args.model == "remote" else args.model
     header = RunHeader(
         model=model_name or args.model, checkpoint=adapter.checkpoint, benchmark=args.benchmark, suite=args.suite,
@@ -229,7 +280,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         seed=args.seed, quantize_lm_head=args.quantize_lm_head, include_conv=args.include_conv,
         quant_report=quant_report,
         extra={"adapter_options": adapter.options, "runner_options": runner_kwargs, "exclude": args.exclude, "only": args.only,
-               "act_calib": (list(args.act_calib) if getattr(args, "act_calib", None) else None)},
+               "act_calib": (list(args.act_calib) if getattr(args, "act_calib", None) else None),
+               **({"rotation": rotation.describe()} if rotation is not None else {})},
     )
     tasks = None
     if args.tasks:
@@ -242,7 +294,6 @@ def cmd_run(args: argparse.Namespace) -> None:
         runner.close()
     summary["out"] = str(out)
     print(json.dumps(summary, indent=2))
-
 
 
 def cmd_search(args: argparse.Namespace) -> None:
@@ -261,16 +312,43 @@ def cmd_search(args: argparse.Namespace) -> None:
         runner.configure_for(adapter)
         runner.max_steps_override = args.probe_horizon  # keep the probe horizon authoritative
 
-    from .search.space import coarse_groups
-    groups = coarse_groups(args.model) if args.groups == "coarse" else MODEL_GROUPS[args.model]
-    if args.levels:
-        menu = tuple(args.levels)
-        groups = [GroupSpec(g.name, g.component, g.only, menu) for g in groups]
+    from .search.space import coarse_groups, full_groups
+    if args.groups == "full":      # fine groups + projector of the pi policies + token embedding table
+        groups = full_groups(args.model, tuple(args.levels) if args.levels else None)
+    else:
+        groups = coarse_groups(args.model) if args.groups == "coarse" else MODEL_GROUPS[args.model]
+        if args.levels:
+            menu = tuple(args.levels)
+            groups = [GroupSpec(g.name, g.component, g.only, menu, g.embedding, g.lift_exclude) for g in groups]
+    if args.group_levels:
+        # one menu per group, e.g. the menus of a continuation run, which start at the allocation of an earlier run
+        per = json.loads(args.group_levels)
+        unknown = set(per) - {g.name for g in groups}
+        if unknown:
+            raise SystemExit(f"unknown groups in --group-levels: {sorted(unknown)}; known: {sorted(g.name for g in groups)}")
+        groups = [GroupSpec(g.name, g.component, g.only, tuple(per.get(g.name, g.levels)), g.embedding, g.lift_exclude)
+                  for g in groups]
+    ref_score = None
+    if args.ref_from:
+        # continuation: the floor stays tau x the full-precision score of the run the allocation comes from
+        from .quant.presets import parse_spec
+        ref = json.loads((Path(args.ref_from) / "result.json").read_text())
+        if ref.get("ref_score") is not None:
+            ref_score = float(ref["ref_score"])
+        else:
+            p0 = ref["path"][0]
+            if not all(parse_spec(l).is_baseline for l in p0["levels"].values()):
+                raise SystemExit(f"--ref-from {args.ref_from}: the first path entry is not full precision")
+            ref_score = float(p0["score"])
+        log.info("continuation run: full-precision score %.3f from %s", ref_score, args.ref_from)
     space = SearchSpace(adapter.component_map(), groups)
     if getattr(args, "act_calib", None):
         # calibrated lattice: smoothing/clip vectors from two un-quantized episodes (cached), applied to every level
         space.act_calib = _collect_act_calib(adapter, runner, args)
         log.info("search on the calibrated lattice: %d calibrated layers", len(space.act_calib))
+    space.rotation = _rotation_bank(args)
+    if space.rotation is not None:
+        log.info("search on the rotated lattice: %s", space.rotation.describe())
     vault = WeightVault(space)
     out = Path(args.out or f"search/{args.model}-{args.suite}")
     out.mkdir(parents=True, exist_ok=True)
@@ -296,15 +374,20 @@ def cmd_search(args: argparse.Namespace) -> None:
     else:
         run_block = make_run_block(adapter, runner, space, vault, episodes_from=args.probe_from, tasks=probe_tasks)
     result = qbd_search(space, run_block, cache, tau=args.tau,
-                        block_size=n_tasks, max_blocks=args.probe_blocks,
-                        max_episodes=args.max_episodes, retry_rejected=not args.no_retry)
+                  block_size=n_tasks, max_blocks=args.probe_blocks,
+                  max_episodes=args.max_episodes, retry_rejected=not args.no_retry,
+                  drop_zero=args.drop_zero, min_saving=args.min_saving,
+                  order=args.order, order_seed=args.order_seed, ref_score=ref_score)
     payload = {
         "model": args.model, "suite": args.suite, "checkpoint": args.checkpoint,
         "probe": {"blocks_max": args.probe_blocks, "from": args.probe_from,
                   "horizon": args.probe_horizon, "tau": args.tau, "n_tasks": n_tasks,
                   "task_ids": [t.task_id for t in probe_tasks] if probe_tasks is not None else None,
-                  "retry_rejected": not args.no_retry,
-                  "act_calib": (getattr(args, "_act_calib_provenance", None) if getattr(args, "act_calib", None) else None)},
+                  "retry_rejected": not args.no_retry, "drop_zero": bool(args.drop_zero),
+                  "min_saving": args.min_saving,
+                  "order": args.order, "order_seed": args.order_seed if args.order == "random" else None,
+                  "act_calib": (getattr(args, "_act_calib_provenance", None) if getattr(args, "act_calib", None) else None),
+                  **({"rotation": space.rotation.describe()} if space.rotation is not None else {})},
         "groups": {g.name: {"layers": len(space.group_layers(g.name)),
                             "params": space.group_params(g.name), "levels": list(g.levels)}
                    for g in space.groups},
@@ -312,61 +395,13 @@ def cmd_search(args: argparse.Namespace) -> None:
         "probe_episodes": result.probes_episodes, "wall_s": round(result.wall_s, 1),
         "stopped_on_budget": result.stopped_on_budget,
     }
+    if ref_score is not None:
+        payload.update({"ref_score": ref_score, "ref_from": args.ref_from, "start_is_allocation": True})
     from .search.greedy import select_point
     payload["selected"] = select_point(payload)      # frozen operating-point rule (see select_point)
     (out / "result.json").write_text(json.dumps(payload, indent=1))
     print(json.dumps({"frontier": result.frontier, "selected": payload["selected"]["levels"], "probe_episodes": result.probes_episodes,
                       "wall_min": round(result.wall_s / 60, 1), "out": str(out)}, indent=1))
-
-
-
-def cmd_baselines(args: argparse.Namespace) -> None:
-    """proxy-guided allocations at a matched budget (see search/baselines.py)."""
-    from .search.baselines import (allocate, budget_sum, proxy_act_stats, proxy_action_error,
-                                   proxy_recon_error, record_trajectory)
-    from .search.greedy import WeightVault
-    from .search.space import MODEL_GROUPS, SearchSpace
-
-    args.checkpoint = resolve_checkpoint(args.model, args.checkpoint, args.benchmark, args.suite)
-    runner = get_runner_cls(args.benchmark)(args.suite, episodes_per_task=args.episode + 1, seed=args.seed)
-    adapter = build_adapter(args)
-    if hasattr(runner, "configure_for"):
-        runner.configure_for(adapter)
-    space = SearchSpace(adapter.component_map(), MODEL_GROUPS[args.model])
-    vault = WeightVault(space)
-
-    # target budget: QbD-VLA's final configuration for this model (result.json), or explicit
-    if args.target_sum is None:
-        res = json.loads(Path(args.search_result).read_text())
-        fin = res["path"][-1]
-        target = fin["w_bits_eff"] + fin["a_bits_eff"]
-    else:
-        target = args.target_sum
-    log.info("baselines: target budget sum = %.3f bits", target)
-
-    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
-    configs = {}
-
-    task, obs_seq, ref = record_trajectory(adapter, runner, episode=args.episode, seed=args.seed + 1234)
-    sens_ae = proxy_action_error(adapter, space, vault, task, obs_seq, ref, seed=args.seed + 1234)
-    configs["action_error"] = allocate(space, sens_ae, target)
-
-    vault.restore()
-    sens_st = proxy_act_stats(adapter, runner, space, episode=args.episode)
-    configs["act_stats"] = allocate(space, sens_st, target)
-
-    vault.restore()
-    sens_re = proxy_recon_error(space)
-    configs["recon_error"] = allocate(space, sens_re, target)
-    vault.restore()
-
-    payload = {"model": args.model, "suite": args.suite, "target_sum": target,
-               "configs": {k: {"levels": c.levels, **space.budget(c)} for k, c in configs.items()},
-               "sensitivities": {k: {f"{g}|{l}": v for (g, l), v in s.items()}
-                                 for k, s in (("action_error", sens_ae), ("act_stats", sens_st),
-                                              ("recon_error", sens_re))}}
-    (out / "baselines.json").write_text(json.dumps(payload, indent=1))
-    print(json.dumps(payload["configs"], indent=1))
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
@@ -375,20 +410,24 @@ def cmd_serve(args: argparse.Namespace) -> None:
     args.checkpoint = resolve_checkpoint(args.model, args.checkpoint, args.benchmark or "libero", args.suite or "default")
     adapter = build_adapter(args)
     if getattr(args, "config", None):
-        # a searched/transferred assignment: the same path verify_config.py uses, so served and verified cells match
-        from .search.space import MODEL_GROUPS, Config, SearchSpace, coarse_groups
+        # a searched/transferred assignment: the same path verify_config.py uses, so a served configuration matches an evaluated one
+        from .search.space import MODEL_GROUPS, Config, SearchSpace, coarse_groups, full_groups
         levels = json.loads(args.config)
-        groups = MODEL_GROUPS[args.model] if args.groups == "fine" else coarse_groups(args.model)
+        groups = (MODEL_GROUPS[args.model] if args.groups == "fine"
+                  else full_groups(args.model) if args.groups == "full" else coarse_groups(args.model))
         space = SearchSpace(adapter.component_map(), groups)
+        space.rotation = _rotation_bank(args)
         known = {g.name for g in space.groups}
         unknown = set(levels) - known
         if unknown:
             raise SystemExit(f"unknown groups in --config: {unknown}; known: {sorted(known)}")
         cfg = Config({g.name: levels.get(g.name, "BASELINE") for g in space.groups})
         applied = space.apply(cfg)
-        quant_report = {"qbd_config": cfg.levels, "budget": space.budget(cfg), "applied": applied, "method": "rtn-groups"}
+        quant_report = {"qbd_config": cfg.levels, "budget": space.budget(cfg), "applied": applied, "method": "rtn-groups",
+                        **({"rotation": space.rotation.describe()} if space.rotation is not None else {})}
     else:
-        quant_report = apply_quantization(adapter, args)
+        quant_report = apply_quantization(adapter, args, rotation=_rotation_bank(args))
+    _release_cached_gpu_memory()
     log.info("serving %s %s | %s %s -> %s", args.model, args.checkpoint, args.method, args.preset, json.dumps(quant_report))
     PolicyServer(adapter, quant_report, host=args.host, port=args.port).serve_forever()
 
@@ -453,7 +492,7 @@ def build_parser() -> argparse.ArgumentParser:
     ins.add_argument("--list-layers", action="store_true")
     ins.set_defaults(func=cmd_inspect)
 
-    run = sub.add_parser("run", help="evaluate one (model, benchmark, suite, preset, scope) cell")
+    run = sub.add_parser("run", help="evaluate one (model, benchmark, suite, preset, scope) setting")
     add_model_args(run)
     run.add_argument("--benchmark", required=True, choices=sorted(BENCHMARKS))
     run.add_argument("--suite", required=True)
@@ -472,9 +511,10 @@ def build_parser() -> argparse.ArgumentParser:
                      help="clip quantile: 0.999 (default) or 0.99 for harder clipping")
     run.add_argument("--act-calib-from", type=int, default=20,
                      help="first init-state index used for calibration rollouts (default 20: disjoint from the "
-                          "evaluation states 0-19; the 2026-08 cells were collected with --act-calib-from 0)")
+                          "evaluation states 0-19)")
     run.add_argument("--act-calib-episodes", type=int, default=2,
                      help="episodes per calibration task (default 2)")
+    _add_rotation_flags(run)
     run.add_argument("--act-calib-tasks", type=int, default=1,
                      help="number of suite tasks used for calibration (default 1)")
     run.add_argument("--only", nargs="*", metavar="GLOB", default=None,
@@ -501,6 +541,7 @@ def build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--preset", default="BASELINE")
     srv.add_argument("--scope", default="e2e")
     srv.add_argument("--method", default="rtn")
+    _add_rotation_flags(srv)
 
     srch = sub.add_parser("search", help="QbD-VLA mixed-precision search")
     srch.add_argument("--model", required=True)
@@ -521,17 +562,35 @@ def build_parser() -> argparse.ArgumentParser:
     srch.add_argument("--act-calib-from", type=int, default=20)
     srch.add_argument("--act-calib-episodes", type=int, default=2)
     srch.add_argument("--act-calib-tasks", type=int, default=1)
+    _add_rotation_flags(srch)
     srch.add_argument("--no-retry", action="store_true",
                       help="ablation: never reconsider a move once it has been rejected (the default retries "
                            "rejected moves after every accept, so a move can pass after another group has changed)")
+    srch.add_argument("--drop-zero", action="store_true",
+                      help="do not try again a move whose batch had no successful episode (by default every "
+                           "rejected move is tried again after each accept); saves one batch per skipped re-trial")
+    srch.add_argument("--min-saving", type=float, default=0.0, metavar="BITS",
+                      help="a move is proposed only if it lowers the parameter-weighted cost W + A by at least "
+                           "this many bits (default 0: every move); keeps groups with a negligible share of the "
+                           "parameters at their precision")
+    srch.add_argument("--order", choices=("desc", "asc", "random"), default="desc",
+                      help="ablation: candidate order within a step. desc = largest saving first (the method), "
+                           "asc = smallest saving first, random = a fresh shuffle at every step (--order-seed)")
+    srch.add_argument("--order-seed", type=int, default=0)
     srch.add_argument("--probe-tasks", type=int, default=None,
-                      help="probe on this many tasks, stratified over families (default: every task; "
-                           "needed for suites with hundreds of heterogeneous tasks, e.g. SIMPLER)")
+                      help="probe on this many tasks, stratified over families (default: every task)")
     srch.add_argument("--tau", type=float, default=0.90)
     srch.add_argument("--max-episodes", type=int, default=6000)
-    srch.add_argument("--groups", choices=("fine", "coarse"), default="fine",
-                      help="group granularity: fine = MODEL_GROUPS, coarse = one group per component (ablation)")
+    srch.add_argument("--groups", choices=("fine", "coarse", "full"), default="fine",
+                      help="group granularity: fine = MODEL_GROUPS, coarse = one group per component, "
+                           "full = fine plus the projector of the pi policies and the token embedding table")
     srch.add_argument("--levels", nargs="*", default=None, help="override the per-group level menu")
+    srch.add_argument("--group-levels", default=None, metavar="JSON",
+                      help="per-group level menus, JSON group -> [levels, highest precision first]; a group that is "
+                           "not named keeps --levels or the default menu")
+    srch.add_argument("--ref-from", default=None, metavar="DIR",
+                      help="continuation run: the first level of every menu is an allocation accepted by the run in "
+                           "DIR, and the floor stays tau x the full-precision score of that run (its result.json)")
     srch.add_argument("--remote-sim", action="store_true",
                       help="run probe episodes in per-task client processes against an in-process policy server")
     srch.add_argument("--client-python", default=None, help="interpreter for probe clients (default: this one)")
@@ -539,25 +598,9 @@ def build_parser() -> argparse.ArgumentParser:
     srch.add_argument("--out", default=None)
     srch.set_defaults(func=cmd_search)
 
-    bl = sub.add_parser("baselines", help="sensitivity-based allocations at a matched budget")
-    bl.add_argument("--model", required=True)
-    bl.add_argument("--benchmark", default="libero")
-    bl.add_argument("--suite", default="libero_spatial")
-    bl.add_argument("--checkpoint", default=None)
-    bl.add_argument("--dtype", default=None)
-    bl.add_argument("--device", default="cuda")
-    bl.add_argument("--seed", type=int, default=0)
-    bl.add_argument("--model-kwargs", nargs="*", metavar="K=V")
-    bl.add_argument("--episode", type=int, default=20, help="init-state index used for the recorded trajectory / stats")
-    bl.add_argument("--search-result", default=None, help="result.json of a search whose final budget is matched")
-    bl.add_argument("--target-sum", type=float, default=None, help="explicit w+a effective-bit target")
-    bl.add_argument("--out", required=True)
-    bl.set_defaults(func=cmd_baselines)
-
-
     srv.add_argument("--config", default=None,
                      help="serve a group-level configuration (JSON group->level, as verify_config.py takes) instead of a uniform preset")
-    srv.add_argument("--groups", choices=("fine", "coarse"), default="fine")
+    srv.add_argument("--groups", choices=("fine", "coarse", "full"), default="fine")
     srv.add_argument("--quantize-lm-head", action="store_true")
     srv.add_argument("--include-conv", action="store_true")
     srv.add_argument("--report-error", action="store_true")

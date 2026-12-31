@@ -1,7 +1,8 @@
-"""Configuration space of the QbD-VLA bit allocation (Section 3.1 of the paper).
+"""Configuration space of the bit allocation (Section 3.1 of the paper).
 
-A model is partitioned into semantic **groups** — VLAQuantBench's culprit
-patterns refined below component granularity. A **configuration** assigns each
+A model is partitioned into layer **groups**: the vision encoder, the language
+backbone, a multi-layer projector where one exists, and the action head split
+by layer role. A **configuration** assigns each
 group one **level** from a small menu (preset-style strings, highest precision
 first). Applying a configuration quantizes each non-baseline group with its
 level's spec, restricted to the group's layers; groups are disjoint by
@@ -21,16 +22,23 @@ import logging
 from dataclasses import dataclass, field
 from typing import Sequence
 
+from torch import nn
+
 from ..components import ComponentMap
 from ..quant.apply import DEFAULT_EXCLUDE_PATTERNS, iter_quantizable, quantize_modules
 from ..quant.presets import parse_spec
 
 log = logging.getLogger(__name__)
 
-__all__ = ["coarse_groups", "GroupSpec", "SearchSpace", "Config", "MODEL_GROUPS", "DEFAULT_LEVELS"]
+__all__ = ["coarse_groups", "full_groups", "with_menus", "GroupSpec", "SearchSpace", "Config", "MODEL_GROUPS",
+           "DEFAULT_LEVELS", "WEIGHT_LEVELS"]
 
 #: Highest precision first. "BASELINE" = leave the group unquantized.
 DEFAULT_LEVELS: tuple[str, ...] = ("BASELINE", "W8A8", "W4A8", "W4A6", "W4A4")
+
+
+#: Weight ladder with activations at the released precision (the cost is then the stored weight width).
+WEIGHT_LEVELS: tuple[str, ...] = ("BASELINE", "W8", "W4", "W3", "W2")
 
 
 @dataclass(frozen=True)
@@ -39,6 +47,8 @@ class GroupSpec:
     component: str                      # ComponentMap component the group lives in
     only: tuple[str, ...] = ()          # patterns within the component; () = the rest
     levels: tuple[str, ...] = DEFAULT_LEVELS
+    embedding: bool = False             # the group holds embedding tables (``only`` names them), not linear layers
+    lift_exclude: bool = False          # ``only`` names layers that the default exclude patterns keep at baseline
 
 
 @dataclass
@@ -63,12 +73,18 @@ class SearchSpace:
         #: optional per-layer activation calibration (SmoothQuant-style smoothing/clip vectors built once from
         #: the un-quantized policy); when set, every level of the lattice is a *calibrated* RTN level
         self.act_calib: dict | None = None
+        #: optional :class:`~qbdvla.quant.rotation.RotationBank`; when set, every linear layer of a
+        #: quantized group is rounded in its rotated basis (weights and inputs), at every level
+        self.rotation = None
         self._build()
 
     # ------------------------------------------------------------------ #
     def _component_layers(self, component: str):
         exclude = list(DEFAULT_EXCLUDE_PATTERNS) + list(self.cmap.exclude.get(component, []))
         allow = list(self.cmap.allow.get(component, []))
+        for g in self.groups:
+            if g.component == component and g.lift_exclude:
+                allow += list(g.only)
         return list(iter_quantizable(self.cmap.roots(component),
                                      exclude_patterns=exclude, allow_patterns=allow))
 
@@ -79,8 +95,21 @@ class SearchSpace:
             by_comp.setdefault(g.component, None)
         for comp in by_comp:
             by_comp[comp] = self._component_layers(comp)
+        # embedding groups: the tables their patterns name, outside the pools of linear layers
+        for g in self.groups:
+            if not g.embedding:
+                continue
+            if not g.only:
+                raise ValueError(f"group {g.name!r}: an embedding group must name its tables")
+            mine = list(iter_quantizable(self.cmap.roots(g.component), include_embedding=True,
+                                         exclude_patterns=(), only_patterns=g.only))
+            mine = [(q, m) for q, m in mine if isinstance(m, nn.Embedding)]
+            if not mine:
+                raise ValueError(f"group {g.name!r}: no embedding table matched {g.only} in {g.component!r}")
+            self._layers[g.name] = mine
+            self._params[g.name] = sum(m.weight.numel() for _, m in mine)
         # patterned groups claim first; pattern-less groups take the remainder
-        for g in sorted(self.groups, key=lambda g: (not g.only,)):
+        for g in sorted((g for g in self.groups if not g.embedding), key=lambda g: (not g.only,)):
             pool = by_comp[g.component]
             mine = []
             for qual, mod in pool:
@@ -127,14 +156,18 @@ class SearchSpace:
     # ------------------------------------------------------------------ #
     def budget(self, cfg: Config) -> dict[str, float]:
         tot = sum(self._params.values())
+        # an embedding table is read by index, so it has no input grid: the activation average runs over the
+        # groups of linear layers only (identical to the plain average when there is no embedding group)
+        tot_a = sum(self._params[g.name] for g in self.groups if not g.embedding)
         wbits = abits = 0.0
         for g in self.groups:
             spec = parse_spec(cfg.levels[g.name])
             w = 16 if spec.weight is None else spec.weight.bits
             a = 16 if spec.act is None else spec.act.bits
             wbits += self._params[g.name] * w
-            abits += self._params[g.name] * a
-        return {"w_bits_eff": wbits / tot, "a_bits_eff": abits / tot}
+            if not g.embedding:
+                abits += self._params[g.name] * a
+        return {"w_bits_eff": wbits / tot, "a_bits_eff": abits / tot_a}
 
     def apply(self, cfg: Config) -> dict[str, int]:
         """Quantize the model in place per ``cfg``. Caller restores weights between configs."""
@@ -145,16 +178,22 @@ class SearchSpace:
             if spec.is_baseline:
                 continue
             names = [q for q, _ in self._layers[g.name]]
+            # ``include_embedding`` is passed for embedding groups only
+            extra = {"include_embedding": True} if g.embedding else {}
+            if self.rotation is not None and not g.embedding:
+                extra["rotation"] = self.rotation
+            # the calibration belongs to the input grid: a weight-only level of a calibrated lattice is plain RTN
+            calib = None if (g.embedding or spec.act is None) else self.act_calib
             rep = quantize_modules(self.cmap.roots(g.component), spec,
                                    only_patterns=names, exclude_patterns=(), allow_patterns=(),
-                                   act_calib=self.act_calib)
+                                   act_calib=calib, **extra)
             if rep.n_layers != len(names):
                 raise RuntimeError(f"group {g.name}: applied {rep.n_layers} != expected {len(names)}")
             applied[g.name] = rep.n_layers
         return applied
 
 
-#: Group definitions per model, following VLAQuantBench's culprit structure.
+#: Layer groups of each policy (the groups listed in the appendix of the paper).
 MODEL_GROUPS: dict[str, list[GroupSpec]] = {
     "pi05": [
         GroupSpec("ve", "ve"),
@@ -190,6 +229,41 @@ MODEL_GROUPS: dict[str, list[GroupSpec]] = {
         GroupSpec("ah_rest", "ah"),
     ],
 }
+
+
+#: The token embedding table of each policy (tied copies count once), for allocations over all stored tensors.
+EMBEDDING_TABLES: dict[str, tuple[str, ...]] = {
+    "pi05": ("*embed_tokens",),
+    "pi0": ("*embed_tokens",),
+    "openvla_oft": ("*embed_tokens",),
+    "xvla": ("*model.shared",),
+}
+
+
+def full_groups(model: str, levels: tuple[str, ...] | None = None) -> list[GroupSpec]:
+    """The fine groups plus what they leave out of the stored model: the multi-modal projector of the pi policies
+    (one linear layer, in no fine group) and the token embedding table."""
+    groups = list(MODEL_GROUPS[model])
+    if levels is not None:
+        groups = [GroupSpec(g.name, g.component, g.only, tuple(levels), g.embedding, g.lift_exclude) for g in groups]
+    lv = tuple(levels) if levels is not None else DEFAULT_LEVELS
+    if model in ("pi05", "pi0") and not any(g.component == "mp" for g in groups):
+        groups.append(GroupSpec("mp", "mp", levels=lv))
+    groups.append(GroupSpec("emb", "llm", EMBEDDING_TABLES[model], levels=WEIGHT_LEVELS, embedding=True))
+    return groups
+
+
+def with_menus(groups: Sequence[GroupSpec], menus: dict[str, Sequence[str]]) -> list[GroupSpec]:
+    """``groups`` with the menu of every group that ``menus`` names (the others keep theirs). A one-entry menu
+    fixes its group, e.g. on the lattice that a descent with a minimum saving can reach."""
+    unknown = set(menus) - {g.name for g in groups}
+    if unknown:
+        raise ValueError(f"unknown groups {sorted(unknown)}; known: {sorted(g.name for g in groups)}")
+    empty = sorted(name for name, menu in menus.items() if len(menu) == 0)
+    if empty:
+        raise ValueError(f"empty menus for {empty}")
+    return [GroupSpec(g.name, g.component, g.only, tuple(menus.get(g.name, g.levels)), g.embedding, g.lift_exclude)
+            for g in groups]
 
 
 def coarse_groups(model: str) -> list[GroupSpec]:

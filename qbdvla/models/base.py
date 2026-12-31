@@ -158,7 +158,7 @@ class VLAAdapter(abc.ABC):
         return peak_memory_gb()
 
     # ------------------------------------------------------------------ #
-    # optional hooks for the LLM-only PTQ experiment
+    # optional hooks for methods that treat the language model as a causal LM
     # ------------------------------------------------------------------ #
     def llm_causal_lm(self) -> nn.Module | None:
         """The HF-style causal LM backbone (``*ForCausalLM``) if the model has one."""

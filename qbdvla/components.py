@@ -145,6 +145,7 @@ def quantize_scope(
     quantize_lm_head: bool = False,
     compute_error: bool = False,
     act_calib: dict | None = None,
+    rotation=None,
 ) -> dict[str, QuantReport]:
     """Quantize the components selected by ``scope``. Returns per-component reports.
 
@@ -167,6 +168,7 @@ def quantize_scope(
             allow_patterns=allow,
             compute_error=compute_error,
             act_calib=act_calib,
+            **({"rotation": rotation} if rotation is not None else {}),
         )
     return reports
 

@@ -8,7 +8,7 @@
 
 <sup>1</sup>Colorado School of Mines &nbsp;&nbsp; <sup>2</sup>Northeastern University &nbsp;&nbsp; <sup>3</sup>USC Institute for Creative Technologies &nbsp;&nbsp; <sup>4</sup>University of Central Florida
 
-<a href="#citation"><img src="https://img.shields.io/badge/arXiv-preprint-b31b1b.svg" alt="arXiv preprint"></a>
+<a href="https://arxiv.org/abs/2610.38661"><img src="https://img.shields.io/badge/arXiv-2610.38661-b31b1b.svg" alt="arXiv:2610.38661"></a>
 <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT">
 <img src="https://img.shields.io/badge/python-3.10%2B-3776ab.svg" alt="Python 3.10+">
 
@@ -18,181 +18,173 @@
   <img src="docs/figures/overview.png" width="100%" alt="Overview of QbD-VLA">
 </p>
 
-<p align="center"><em><b>QbD-VLA.</b> A group is lowered by one level, the policy is rolled out in simulation with every
-other group at its current bit widths, and the move is kept only if its success estimate stays above the floor. The
-search repeats until no move passes. The selected allocation (here X-VLA, W4.16 / A5.90) is deployed unchanged.</em></p>
+<p align="center"><em><b>QbD-VLA.</b> A VLA policy (X-VLA) has one weight / activation bit width per group, and the
+allocation shown is the one selected on LIBERO-Spatial (effective W3.00 / A5.84). A group is lowered by one level, first
+in its weights and then in its activations, the policy is rolled out, and the move is kept only if its success rate
+stays above the floor. On the FR3 arm the same loop runs with physical trials.</em></p>
 
-QbD-VLA assigns weight and activation bit widths to the layer groups of a vision-language-action (VLA) policy from
+QbD-VLA selects the weight and activation bit widths of the layer groups of a vision-language-action (VLA) policy from
 **closed-loop task success** instead of a sensitivity score computed on calibration data. Starting from full precision,
-it lowers one group by one level at a time (FP → W8A8 → W4A8 → W4A6 → W4A4) and scores each candidate in simulation
-with every other group at its current bit widths, so the effect of a group is measured in the configuration it will
-run in. Each candidate gets one to three batches of one episode per task, and a sequential test on Wilson bounds keeps
-the move only if the success estimate stays above a floor relative to full precision. Quantization is round-to-nearest
-without calibration, and no policy is trained.
+it lowers one group by one level at a time, first for the weights (FP → W8 → W4 → W3) and then for the activations
+(FP → A8 → A6 → A4). Each candidate is evaluated in simulation with the other groups at their current bit widths, for
+one to three batches of one episode per task. The move is kept only if the success rate does not fall below 90% of that
+of the full-precision policy. A rejected move becomes eligible again after every accepted one, since a change in another
+group can make it acceptable. The default quantizer is round-to-nearest without calibration, and no policy is trained.
 
-## Results
+This repository contains the bit allocation, the quantizers it allocates over, adapters that run the four policies of
+the paper (π0.5, OpenVLA-OFT, X-VLA and π0) through their official inference code, a LIBERO runner that follows the
+official protocol, and the script that evaluates a selected configuration.
 
-### Simulation
+## Layout
 
-Average success (%) over the four LIBERO suites. The QbD-VLA allocation is selected on LIBERO-Spatial and applied
-unchanged to Object, Goal and Long; bits are parameter-weighted nominal values over all layer groups.
+```
+qbdvla/
+  search/greedy.py         one stage of the allocation (Section 3.3), the acceptance rule (Section 3.2) and the
+                           selection of the final configuration (Section 3.4)
+  search/space.py          layer groups of each policy, levels, and the cost of a configuration (Section 3.1)
+  search/probe.py          the short evaluation batches: one episode per task with a shortened horizon
+  search/remote_probe.py   the same batches with the simulator in separate processes
+  quant/                   round-to-nearest quantization of weights and layer inputs (fake_quant.py, apply.py,
+                           presets.py), the calibrated quantizer (act_calib.py) and the rotation quantizer (rotation.py)
+  components.py            vision encoder, projector, language backbone and action head of a policy
+  models/                  adapters: pi0 and pi0.5 (LeRobot), OpenVLA-OFT, X-VLA
+  benchmarks/              the LIBERO runner (official task lists, initial states, horizons, success flag) with its
+                           visual perturbations and instruction variants
+  results.py               the record format of an evaluation (one header, then one line per episode)
+  remote.py                policy server and client
+  cli.py                   the `qbdvla` command
+scripts/
+  verify_config.py         evaluates one configuration under the official protocol
+  stage_menus.py           level menus of the stages that follow the weight stage
+  seed_start.py            copies the record of the starting allocation into a run with more groups
+  env/                     environment setup per policy family, pinned to the upstream commits that were used
+configs/models/*.yaml      released checkpoints and released precision of each policy
+tests/                     unit tests of the quantizers, the groups, the records and the allocation (CPU only)
+```
 
-| Policy | Full precision | Uniform W4A4 | Uniform W4A6 | QbD-VLA | QbD-VLA bits (W / A) |
-|---|---:|---:|---:|---:|---:|
-| π0.5 | 96.8 | 0.0 | 96.5 | 96.2 | 4.00 / 5.74 |
-| OpenVLA-OFT | 96.5 | 0.0 | 22.4 | 91.8 | 4.00 / 5.94 |
-| X-VLA | 97.6 | 0.0 | 61.9 | 95.8 | 4.16 / 5.90 |
-| π0 | 74.6 | 56.0 | 72.0 | 73.5 | 4.14 / 4.47 |
+In the code, a short evaluation batch is a `probe` block, the full-precision reference is the `anchor`, and the level
+`BASELINE` is the released precision.
 
-Sensitivity-based allocations (action error, activation kurtosis, reconstruction error) at the same cost reach 27.5,
-0.0 and 52.0% on π0.5 LIBERO-Spatial, where QbD-VLA reaches 98.5%. On SIMPLER the best allocation reaches 66.8%
-against 64.8% for uniform W4A6.
-
-### Real robot
-
-<p align="center">
-  <img src="docs/figures/fr3_trials.gif" width="100%" alt="FR3 trials of X-VLA and pi0.5 at full precision and with the QbD-VLA allocation">
-</p>
-
-X-VLA and π0.5 are fine-tuned with LoRA on 411 demonstrations of a Franka Research 3 arm picking up a cube of a named
-colour, and the allocations selected on LIBERO-Spatial are deployed unchanged. For X-VLA the allocation succeeds on 13
-of 30 trials (11 at full precision). For π0.5 it succeeds on none of six (six at full precision) and never commands the
-gripper to close; the action-error and kurtosis allocations at the same cost also fail on all six, and uniform W8A8
-succeeds on five. **Evaluate a selected configuration on the target robot and task before deploying it.**
-
-<p align="center">
-  <img src="docs/figures/robot_examples.jpg" width="100%" alt="Example FR3 trials">
-</p>
-
-<p align="center"><em>Example trials of full precision, QbD-VLA, and the action-error and kurtosis allocations, three
-frames per trial, for X-VLA (left) and π0.5 (right).</em></p>
-
-The results video (LIBERO rollouts and FR3 trials, conditions side by side) is attached to the
-[GitHub release](https://github.com/jiuyixu25/QbD-VLA/releases).
+QbD-VLA builds on [VLAQuantBench](https://github.com/jiuyixu25/VLAQuantBench)
+([arXiv:2609.25376](https://arxiv.org/abs/2609.25376)): the round-to-nearest quantizer, the component decomposition, the
+policy adapters and the benchmark runners follow its closed-loop protocol, and the layer groups are its group
+definitions.
 
 ## Install
 
-```bash
+```
 git clone https://github.com/jiuyixu25/QbD-VLA && cd QbD-VLA
-pip install -e .                           # the package: torch, numpy, pyyaml, tqdm
-python -m pytest -q tests                  # CPU unit tests
+pip install -e ".[dev]"                    # the package (torch, numpy, pyyaml, tqdm) and pytest, Python 3.10 or later
+python -m pytest -q tests                  # unit tests, CPU only
 
-bash scripts/env/setup_lerobot.sh          # pi0, pi0.5 (LeRobot 0.5.2) + LIBERO
-bash scripts/env/setup_openvla_oft.sh      # OpenVLA-OFT (moojink fork) + LIBERO
-bash scripts/env/setup_xvla.sh             # X-VLA (clones the model code into third_party/X-VLA)
-bash scripts/env/setup_simpler.sh          # SIMPLER, when the simulator is served separately
+bash scripts/env/setup_lerobot.sh          # pi0 and pi0.5 (LeRobot 0.5.2) with LIBERO
+bash scripts/env/setup_openvla_oft.sh      # OpenVLA-OFT with LIBERO
+bash scripts/env/setup_xvla.sh             # X-VLA
 ```
 
 The policy stacks are mutually incompatible, so each script creates its own conda environment and installs this
 package into it. Checkpoints are the released ones listed in `configs/models/*.yaml` and are downloaded on first use.
-LIBERO runs need `MUJOCO_GL=egl`.
+LIBERO needs a rendering backend, for example `MUJOCO_GL=egl` on a headless machine. The LIBERO simulator of X-VLA
+runs in client processes (see `--remote-sim` below), so the environment of the client interpreter needs LIBERO and
+this package.
 
-## Run an allocation
+## Settings of the paper
 
-The command-line flags `--probe-*` set the short evaluation batches of Section 3.2. The defaults are the settings of
-the paper: one episode per task from initial states 20 to 22 (`--probe-from 20`), at most three batches per candidate
-(`--probe-blocks 3`), Wilson parameters 1.28 / 1.96, a minimum full-precision score of 0.5, and a cap of 6,000 newly
-executed episodes (`--max-episodes 6000`). Cached batches are reused when a configuration recurs and do not count
-toward the cap; a stopped run resumes from its cache.
+| Setting | Value | Where |
+|---|---|---|
+| Batch | one episode per task, initial state 20 + i in batch i | `--probe-from 20` |
+| Batches per candidate | at most 3 | `--probe-blocks 3` |
+| Horizon during allocation | 150 steps on LIBERO-Spatial | `--probe-horizon 150` |
+| Floor | 0.90 times the full-precision score on the same batches | `--tau 0.90` |
+| Acceptance and rejection | lower Wilson bound with z = 1.28, upper Wilson bound with z = 1.96 | `race` in `search/greedy.py` |
+| Final selection | upper Wilson bound with z = 1.28 | `select_point` in `search/greedy.py` |
+| Minimum full-precision score | 0.5 | `min_anchor` of `qbd_search` |
+| Minimum saving of a move | 0.001 bits | `--min-saving 0.001` |
+| Weight levels | FP, W8, W4, W3 | `--levels BASELINE W8 W4 W3` |
+| Activation levels | FP, A8, A6, A4 | `scripts/stage_menus.py <run> act` |
+| Evaluation | initial states 0 to 19 of every task, official horizon | `--episodes 20` |
 
-```bash
-qbdvla search --model pi05        --benchmark libero --suite libero_spatial --tau 0.75 --probe-horizon 120 --out search/pi05-spatial
-qbdvla search --model openvla_oft --benchmark libero --suite libero_spatial --tau 0.90 --probe-horizon 120 --out search/oft-spatial
-qbdvla search --model xvla        --benchmark libero --suite libero_spatial --tau 0.90 --probe-horizon 300 --out search/xvla-spatial
-qbdvla search --model pi0         --benchmark libero --suite libero_spatial --tau 0.90 --probe-horizon 120 --out search/pi0-spatial
+## Run the allocation
 
-# SIMPLER, X-VLA: 24 tasks at tau 0.90, or 40 tasks at tau 0.95
-qbdvla search --model xvla --benchmark simpler --suite google_robot_va --probe-tasks 24 --tau 0.90 --probe-horizon 120 --out search/xvla-simpler-va
+The three runs below share one set of batches and one floor. Every run writes `result.json` and `probes.jsonl` into its
+`--out` folder, and a stopped run continues from `probes.jsonl` when the same command is started again.
+
+```
+# 1. weight stage, from full precision
+qbdvla search --model pi05 --benchmark libero --suite libero_spatial \
+    --tau 0.90 --probe-from 20 --probe-blocks 3 --probe-horizon 150 --min-saving 0.001 \
+    --levels BASELINE W8 W4 W3 --out search/pi05-w
+
+# 2. activation stage under the selected weight allocation: QbD-VLA (W+A)
+mkdir -p search/pi05-wa && cp search/pi05-w/probes.jsonl search/pi05-wa/
+qbdvla search --model pi05 --benchmark libero --suite libero_spatial \
+    --tau 0.90 --probe-from 20 --probe-blocks 3 --probe-horizon 150 --min-saving 0.001 \
+    --ref-from search/pi05-w --group-levels "$(python scripts/stage_menus.py search/pi05-w act)" \
+    --out search/pi05-wa
+
+# 3. the token embedding table and the single-layer projector added to the weight allocation: QbD-VLA (W)
+python scripts/seed_start.py search/pi05-w search/pi05-wf pi05
+qbdvla search --model pi05 --benchmark libero --suite libero_spatial \
+    --tau 0.90 --probe-from 20 --probe-blocks 3 --probe-horizon 150 --min-saving 0.001 \
+    --ref-from search/pi05-w --groups full \
+    --group-levels "$(python scripts/stage_menus.py search/pi05-w rest pi05)" --out search/pi05-wf
 ```
 
-`search/<run>/result.json` holds the settings, the groups with their parameter counts, every accepted configuration
-with its short-batch estimate, and the selected configuration (`selected.levels`); `probes.jsonl` caches every
-short-batch evaluation. `--groups coarse` (one group per component), `--no-retry`, `--probe-horizon 60`, `--tau` and
-`--act-calib` give the protocol ablations.
+`--model` is one of `pi05`, `pi0`, `openvla_oft` and `xvla`. `--ref-from` keeps the floor of the weight stage, and the
+copied records keep the starting allocation from being scored a second time. With `--remote-sim` the policy is served
+from the search process and the simulator of every task runs in a short client process, started with the interpreter
+given by `--client-python` (default: the current one). X-VLA needs this flag because its simulator stack cannot build
+a second task environment in one process, and the flag can be used with the other policies as well.
+
+`result.json` holds the settings, the groups with their parameter counts and levels, every accepted configuration with
+its batch score (`path`), and the selected configuration (`selected.levels`). `probes.jsonl` holds every batch result.
+
+The two other quantizers of the paper change the activation stage only. The calibrated quantizer adds
+`--act-calib ve llm ah --act-calib-from 20` to run 2 (`ve mp llm ah` for OpenVLA-OFT), and the rotation quantizer adds
+`--rotate`. The calibrated quantizer takes its statistics from two full-precision episodes and caches them under
+`~/.cache/qbdvla/actcalib/`. The menus printed by `stage_menus.py` are plain JSON, so a level can be appended by hand.
+The rotation quantizer of the paper has A3 after A4 in every menu.
 
 ## Evaluate a configuration
 
-Every reported LIBERO cell uses initial states 0 to 19 of every task (200 episodes) with the official horizon of each
-policy; SIMPLER cells use the 864 episodes of the visual-matching split.
-
-```bash
-# a group-level configuration, here the pi0.5 allocation; --suite libero_object / libero_goal / libero_10 give the
-# transfer cells with the same configuration
+```
+# the selected configuration of a run, here on LIBERO-Spatial. --groups full is needed for the configuration of run 3.
 python scripts/verify_config.py --model pi05 --suite libero_spatial --episodes 20 \
-    --config '{"ve": "W4A6", "llm": "W4A6", "ah_attn": "W4A4", "ah_adarms_in": "W4A6", "ah_adarms_post": "W4A4", "ah_mlp": "W4A4", "ah_plumbing": "W4A4"}' \
-    --out results/libero/libero_spatial/pi05/qbd-final.jsonl
+    --config "$(python -c "import json; print(json.dumps(json.load(open('search/pi05-wa/result.json'))['selected']['levels']))")" \
+    --out results/libero/libero_spatial/pi05/qbd-wa.jsonl
 
-# full precision and uniform cells
+# full precision and a uniform setting
 qbdvla run --model pi05 --benchmark libero --suite libero_spatial --preset BASELINE --episodes 20
 qbdvla run --model pi05 --benchmark libero --suite libero_spatial --preset W4A6 --scope e2e --episodes 20
-
-# sensitivity-based allocations at the cost of the selected configuration (W + A = 9.74 for pi0.5),
-# then verify_config.py on each configuration in baselines.json
-qbdvla baselines --model pi05 --benchmark libero --suite libero_spatial --target-sum 9.74 --out search/pi05-spatial-baselines
-
-# UFR: uniform descent, then single-group relaxation, with the same batches and test
-python scripts/uniform_floor_relax.py --model pi05 --suite libero_spatial --tau 0.75 --horizon 120 --out search/pi05-ufr
 ```
 
-Every run writes `results/<benchmark>/<suite>/<model>/<tag>.jsonl`: a header with the model, checkpoint,
-configuration and nominal bits, then one record per episode with task, initial state, success, steps and latency.
-`qbdvla summarize results/` aggregates a directory of such files.
+`--suite libero_object`, `libero_goal` and `libero_10` evaluate the same configuration on the other suites. The flags of
+the calibrated and the rotation quantizer are the same as above. For X-VLA, run one task per process (`--tasks 0` to
+`--tasks 9`) with the same `--out` file, which is extended by every process.
 
-## Reproduce the tables
+Every evaluation writes one JSONL file: a header with the model, the checkpoint, the configuration and its nominal
+bits, then one record per episode with the task, the initial state, the outcome, the number of steps and the latency.
+Each command prints the number of episodes and the success rate when it finishes.
+`qbdvla summarize results/` tabulates the files of the uniform settings by preset. Files written by `verify_config.py`
+all carry the preset label `SEARCHED`, so keep the files of different selected configurations of one policy and suite
+in separate folders before summarizing them.
 
-```bash
-python tables/make_tables.py               # standard library only; writes tables/generated/
-```
+## Scope
 
-[`records/`](records/README.md) holds every evaluation cell and allocation run behind the simulation results; the script
-regenerates Tables 1, 2, 3, 4 and 7, the group-interaction numbers quoted in the text, and a per-cell summary
-(`cells.csv`) from them.
+This repository holds the method. The comparison allocators, the CALVIN and SIMPLER runners, the measurement of
+packed memory and latency, the robot client and the evaluation records are not part of it.
 
-## Repository layout
-
-```
-qbdvla/
-  search/greedy.py       the allocation: one group one level at a time, short closed-loop batches, a sequential test on
-                         Wilson bounds against a relative floor, rejected moves retried after every accept, and the
-                         operating-point rule (select_point)
-  search/space.py        the layer groups of each policy (MODEL_GROUPS), the levels FP / W8A8 / W4A8 / W4A6 / W4A4,
-                         and the nominal cost of a configuration
-  search/probe.py        the short batches: one episode per task from held-out initial states, shortened horizon
-  search/baselines.py    sensitivity-based allocators: action error, activation kurtosis, reconstruction error (Table 3)
-  quant/                 round-to-nearest weight and activation quantization, presets, in-place application; act_calib.py
-                         is the activation calibration used only by the calibrated cells
-  components.py          vision encoder / projector / language backbone / action head decomposition of a policy
-  models/                adapters: pi0 and pi0.5 (LeRobot), OpenVLA-OFT, X-VLA; openpi_ws.py is the client used to
-                         evaluate the ActQuant runtime
-  benchmarks/            LIBERO and SIMPLER runners: official task lists, initial states, horizons, metric
-  results.py             the record format (one header, then one line per episode)
-  remote.py              policy server and client, for a policy and a simulator in different environments
-  cli.py                 the `qbdvla` command
-scripts/
-  verify_config.py       evaluates one group-level configuration under the official protocol (every mixed-precision cell)
-  uniform_floor_relax.py the two-stage allocator UFR of Table 3
-  path_verification.py   short-batch decision against full-protocol success along an accepted path (Section 4.4)
-  env/                   environment setup per policy family, pinned to the upstream commits that were used
-configs/
-  models/*.yaml          official checkpoints and baseline precision per policy
-  simpler/*.json         the official SIMPLER task tables
-tests/                   unit tests of the quantizer, the group logic, the records and the allocation (CPU only)
-tables/make_tables.py    regenerates the paper's tables from records/
-records/                 every evaluation cell and allocation run behind the simulation results
-```
-
-QbD-VLA builds on [VLAQuantBench](https://github.com/jiuyixu25/VLAQuantBench) ([arXiv:2609.25376](https://arxiv.org/abs/2609.25376)):
-the round-to-nearest quantizer, the component decomposition, the policy adapters and the benchmark runners follow its
-closed-loop protocol, and the layer groups are its group definitions.
+The code, the evaluation records and the table scripts of the first arXiv version (October 2026) stay in the history
+of this repository at commit [`4df8de3`](https://github.com/jiuyixu25/QbD-VLA/tree/4df8de383b9214ae8e789273ee5f2c94576fe455).
 
 ## Citation
 
 ```bibtex
-@misc{xu2026qbdvla,
-  title  = {Quantize by Doing: Task-Guided Mixed-Precision Quantization of Vision-Language-Action Models},
-  author = {Xu, Jiuyi and Hu, Xiao and Chen, Meida and Wang, Song and Ye, Yang and Shi, Yangming},
-  year   = {2026},
-  note   = {arXiv preprint}
+@article{xu2026qbdvla,
+  title   = {Quantize by Doing: Task-Guided Mixed-Precision Quantization of Vision-Language-Action Models},
+  author  = {Xu, Jiuyi and Hu, Xiao and Chen, Meida and Wang, Song and Ye, Yang and Shi, Yangming},
+  journal = {arXiv preprint arXiv:2610.38661},
+  year    = {2026}
 }
 ```
 

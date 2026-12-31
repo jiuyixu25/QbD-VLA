@@ -24,6 +24,8 @@ LIBERO_SUITES = ["libero_spatial", "libero_object", "libero_goal", "libero_10"]
 METRIC = {
     "libero": ("success", 100.0, "binomial", "SR (%)"),
     "simpler": ("success", 100.0, "binomial", "SR (%)"),
+    "calvin": ("subtasks_completed", 1.0, "mean", "Avg. Len."),
+    "vlabench": ("progress_score", 100.0, "mean", "Avg. PS"),
 }
 
 
@@ -137,7 +139,7 @@ def render_markdown(fields: list[str], cols: list[str], table: dict[tuple, dict[
     out.write("| " + " | ".join(fields + cols) + " |\n")
     out.write("|" + "---|" * (len(fields) + len(cols)) + "\n")
     for row_key, per in table.items():
-        vals = [per[c].fmt(ci=ci) if c in per else "—" for c in cols]
+        vals = [per[c].fmt(ci=ci) if c in per else "-" for c in cols]
         out.write("| " + " | ".join([str(x) for x in row_key] + vals) + " |\n")
     return out.getvalue()
 

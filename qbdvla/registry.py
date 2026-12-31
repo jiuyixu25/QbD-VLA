@@ -18,12 +18,10 @@ MODELS: dict[str, str] = {
     "pi05": "qbdvla.models.pi0_lerobot:Pi05Adapter",
     "xvla": "qbdvla.models.xvla:XVLAAdapter",
     "remote": "qbdvla.remote:RemoteAdapter",  # client for `qbdvla serve`
-    "openpi_ws": "qbdvla.models.openpi_ws:OpenPIWebsocketAdapter",  # client for a third-party openpi-protocol server
 }
 
 BENCHMARKS: dict[str, str] = {
     "libero": "qbdvla.benchmarks.libero:LiberoRunner",
-    "simpler": "qbdvla.benchmarks.simpler:SimplerRunner",
 }
 
 

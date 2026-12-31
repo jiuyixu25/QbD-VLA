@@ -19,7 +19,6 @@ run "$ENV" python -m pip install --no-deps -e "$THIRD_PARTY/LIBERO"
 run "$ENV" python -m pip install "flash-attn==2.5.5" --no-build-isolation || \
   echo "  !! flash-attn not installed: OpenVLA falls back to eager attention (slower, same numerics)"
 
-
 write_libero_config "$THIRD_PARTY/LIBERO/libero/libero"
 install_qbdvla "$ENV"
 run "$ENV" python - <<'PY'
@@ -29,4 +28,4 @@ assert torch.__version__.startswith("2.2"), f"torch must stay at 2.2.x, got {tor
 assert "is_causal=False" in inspect.getsource(m.LlamaSdpaAttention.forward), "the moojink transformers fork is not installed"
 print(f"OK torch {torch.__version__} | transformers {transformers.__version__} (fork) | timm {timm.__version__}")
 PY
-echo "done: MUJOCO_GL=egl qbdvla run --model openvla_oft --benchmark libero --suite libero_spatial --preset W4"
+echo "done: MUJOCO_GL=egl qbdvla run --model openvla_oft --benchmark libero --suite libero_spatial --preset W4 --episodes 20"

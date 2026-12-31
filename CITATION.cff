@@ -4,11 +4,10 @@ title: "Quantize by Doing: Task-Guided Mixed-Precision Quantization of Vision-La
 abstract: >-
   A task-guided mixed-precision quantization method for vision-language-action
   models that selects weight and activation bit widths per layer group from
-  task success in short closed-loop evaluations, scoring every candidate with
-  the other groups at their current bit widths and bounding the simulation cost
-  with a sequential test on Wilson bounds.
-date-released: "2026-10-28"
-version: "1.0.0"
+  task success in short closed-loop evaluations, evaluating every candidate with
+  the other groups at their current bit widths.
+date-released: "2026-12-31"
+version: "2.0.0"
 authors:
   - family-names: Xu
     given-names: Jiuyi
@@ -36,3 +35,22 @@ keywords:
   - post-training quantization
   - closed-loop evaluation
   - robot learning
+preferred-citation:
+  type: article
+  title: "Quantize by Doing: Task-Guided Mixed-Precision Quantization of Vision-Language-Action Models"
+  authors:
+    - family-names: Xu
+      given-names: Jiuyi
+    - family-names: Hu
+      given-names: Xiao
+    - family-names: Chen
+      given-names: Meida
+    - family-names: Wang
+      given-names: Song
+    - family-names: Ye
+      given-names: Yang
+    - family-names: Shi
+      given-names: Yangming
+  journal: "arXiv preprint arXiv:2610.38661"
+  year: 2026
+  url: "https://arxiv.org/abs/2610.38661"

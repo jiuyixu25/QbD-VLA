@@ -3,7 +3,7 @@
 The main sweep deliberately uses calibration-free per-token absmax activation
 quantization. This module is the controlled *counter*-condition: a lightweight,
 rollout-based calibration that answers whether the W4A4 collapse is intrinsic
-to VLA activations or an artifact of naive dynamic scaling — and, applied
+to VLA activations or an artifact of naive dynamic scaling - and, applied
 component-wise, *which* component's activations are the ones that need it.
 
 Procedure (no retraining, no hyperparameter search):
@@ -23,7 +23,7 @@ Procedure (no retraining, no hyperparameter search):
    precision; only the quantization grids see the redistributed ranges.
 
 Statistics are collected once per (model, checkpoint, suite, component set)
-and cached on disk, so the six cells of the calibration experiment share one
+and cached on disk (``~/.cache/qbdvla/actcalib``), so runs with the same key share one
 collection run.
 """
 
@@ -105,7 +105,7 @@ def collect_stats(
     """Observe ``layers`` while ``run_episodes()`` drives the un-quantized policy.
 
     Returns ``{name: {"absmax": (C,), "q_hi": (C,)}}`` on CPU. Layers that were
-    never called (0 observations) are dropped with a warning — calibrating them
+    never called (0 observations) are dropped with a warning - calibrating them
     would install garbage.
     """
     observers: dict[str, _Observer] = {}

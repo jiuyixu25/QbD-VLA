@@ -46,17 +46,3 @@ YAML
     echo "  wrote ~/.libero/config.yaml -> $libero_pkg"
   fi
 }
-
-# setup_simpler <env>  -- SimplerEnv + ManiSkill2_real2sim (sapien 2.2, Vulkan, numpy < 2)
-setup_simpler() {
-  local env="$1"
-  clone_pinned https://github.com/simpler-env/SimplerEnv.git SimplerEnv 06accaca93535902d408da4855f21cece12bceb7
-  git -C "$THIRD_PARTY/SimplerEnv" submodule update --init --recursive ManiSkill2_real2sim
-  run "$env" python -m pip install "numpy==1.24.4"
-  run "$env" python -m pip install -e "$THIRD_PARTY/SimplerEnv/ManiSkill2_real2sim"
-  run "$env" python -m pip install -e "$THIRD_PARTY/SimplerEnv"
-  echo "  SIMPLER needs the NVIDIA Vulkan ICD; if envs fail with"
-  echo "  'vk::Instance::enumeratePhysicalDevices: ErrorInitializationFailed', install libvulkan1 and"
-  echo "  copy the ICD files from $THIRD_PARTY/SimplerEnv/ManiSkill2_real2sim/docker/ into /usr/share/vulkan/icd.d/."
-  echo "  export SIMPLER_DIR=$THIRD_PARTY/SimplerEnv   # so the overlay image paths resolve"
-}

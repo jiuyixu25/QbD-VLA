@@ -56,8 +56,10 @@ def _prepend_repo(repo: str | None) -> str:
 
 
 def resolve_unnorm_key(norm_stats: dict, suite: str) -> str:
-    """Mirror of ``check_unnorm_key`` in the official ``run_libero_eval.py``."""
-    key = suite
+    """Mirror of ``check_unnorm_key`` in the official ``run_libero_eval.py``. LIBERO-CF suites reuse the base
+    suite's checkpoint (see ``resolve_checkpoint``) and therefore its normalisation statistics."""
+    from ..benchmarks.libero import CF_SUITES
+    key = CF_SUITES.get(suite, suite)
     if key not in norm_stats and f"{key}_no_noops" in norm_stats:
         key = f"{key}_no_noops"
     if key not in norm_stats:

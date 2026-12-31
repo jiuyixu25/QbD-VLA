@@ -94,6 +94,11 @@ class XVLAAdapter(VLAAdapter):
         self.fr3_grip_thr = float(kwargs.get("fr3_grip_thr", 0.5))
         self.fr3_grip_lookahead = int(kwargs.get("fr3_grip_lookahead", 15))
         self.fr3_settle_m = float(kwargs.get("fr3_settle_m", 0.02))
+        # rows by which the close command leads the predicted finger reading (0 = off): see _act_fr3
+        self.fr3_grip_lead = int(kwargs.get("fr3_grip_lead", 0))
+        # X-VLA's training reader decodes JPEG frames with cv2 and does not convert them (datasets/utils.py), so a policy
+        # fine-tuned through it saw red and blue exchanged. 1 feeds the network that channel order; 0 keeps true RGB.
+        self.fr3_bgr = bool(kwargs.get("fr3_bgr", False))
         self.processor = None
         self._plan: deque = deque()
         self._proprio: np.ndarray | None = None
@@ -208,6 +213,8 @@ class XVLAAdapter(VLAAdapter):
                 if hit is None:
                     raise ValueError(f"FR3 protocol needs a {names[0]!r} image; got {sorted(obs.images)}")
                 images.append(obs.images[hit])
+            if bool(int(task.extra.get("fr3_bgr", getattr(self, "fr3_bgr", False)))):
+                images = [np.asarray(im)[..., ::-1] for im in images]
             action = self._infer(images, obs.instruction, proprio, DOMAIN_IDS["fr3"])
             hz = float(task.extra.get("fr3_hz", getattr(self, "fr3_hz", 15.0)))
             chunk = int(task.extra.get("fr3_chunk", getattr(self, "fr3_chunk", 8)))
@@ -226,9 +233,21 @@ class XVLAAdapter(VLAAdapter):
             foresee = bool(np.max(action[:max(1, lookahead), 9]) > thr)
             if foresee and arrived:
                 self._fr3_closed = True
-            for row in action[:max(1, min(chunk, len(action)))]:
+            # fr3_grip_lead > 0: the predicted reading passes the threshold about 15 ticks (8 rows) after the moment the
+            # demonstrations command the close, because the fingers need that long. A row whose own reading exceeds the
+            # threshold therefore closes a second late, and the planned lift (about 22 ticks after the demonstrated command)
+            # can begin before the fingers have reached the cube. With a lead, a row commands the close when the reading
+            # is predicted to pass the threshold within the next `lead` rows, which is when the demonstrations command it,
+            # and the close is kept for the rest of the episode (the demonstrations never reopen before the lift).
+            lead = int(task.extra.get("fr3_grip_lead", getattr(self, "fr3_grip_lead", 0)))
+            close_row = None
+            for k, row in enumerate(action[:max(1, min(chunk, len(action)))]):
                 euler = R.mat_to_euler_xyz(R.rot6d_rows_to_mat(row[3:9]))
+                if lead > 0 and not self._fr3_closed and float(np.max(action[k:k + 1 + lead, 9])) > thr:
+                    self._fr3_closed = True
                 grip = 1.0 if (self._fr3_closed or row[9] > thr) else 0.0
+                if grip and close_row is None:
+                    close_row = k
                 cmd = np.concatenate([row[:3], euler, [grip]])
                 self._plan.extend([cmd] * repeat)
             dbg = os.environ.get("FR3_DEBUG_LOG")
@@ -236,7 +255,7 @@ class XVLAAdapter(VLAAdapter):
                 import json, time as _t
                 with open(dbg, "a") as f:
                     f.write(json.dumps({"t": round(_t.time(), 3), "step": int(obs.step), "state": [round(float(v), 4) for v in st],
-                                        "grip_raw": [round(float(v), 3) for v in action[:, 9]], "arrived": arrived, "foresee": foresee, "closed": bool(self._fr3_closed),
+                                        "grip_raw": [round(float(v), 3) for v in action[:, 9]], "arrived": arrived, "foresee": foresee, "closed": bool(self._fr3_closed), "lead": lead, "close_row": close_row,
                                         "xyz_rows": [[round(float(v), 4) for v in r[:3]] for r in action[:8]], "thr": thr}) + "\n")
         return np.asarray(self._plan.popleft(), dtype=np.float64)
 

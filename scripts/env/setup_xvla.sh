@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # X-VLA (Florence-2 + soft-prompted flow-matching transformer), FP32.
-# X-VLA is served over `qbdvla serve` so the
-# simulator can live in its own environment.
+# The LIBERO simulator of X-VLA runs in client processes (`qbdvla search --remote-sim`, `qbdvla run --model remote`).
+# Their interpreter (--client-python, default: the one of the search) needs LIBERO and this package.
 #   bash scripts/env/setup_xvla.sh [env_name]
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 ENV="${1:-xvla-stable}"
@@ -15,4 +15,4 @@ import transformers, torch, timm, fastapi, uvicorn, json_numpy, cv2  # noqa: F40
 assert transformers.__version__ <= "4.51.3", "X-VLA pins transformers <= 4.51.3"
 print(f"OK torch {torch.__version__} | transformers {transformers.__version__} | timm {timm.__version__}")
 PY
-echo "done: qbdvla serve --model xvla --benchmark libero --preset W4A6 --port 8010"
+echo "done: qbdvla serve --model xvla --benchmark libero --preset W4 --port 8010"
