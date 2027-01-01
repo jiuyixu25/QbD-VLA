@@ -35,6 +35,34 @@ This repository contains the bit allocation, the quantizers it allocates over, a
 the paper (π0.5, OpenVLA-OFT, X-VLA and π0) through their official inference code, a LIBERO runner that follows the
 official protocol, and the script that evaluates a selected configuration.
 
+## Example rollouts
+
+<p align="center">
+  <img src="docs/figures/libero_rollouts.gif" width="100%" alt="pi0.5 in LIBERO at full precision and with uniform W4A4">
+</p>
+
+<p align="center"><em><b>Simulation.</b> π0.5 on one task of each LIBERO suite, at full precision and with uniform W4A4,
+each pair from the same initial state. Uniform W4A4 yields 0% on every suite for this policy.</em></p>
+
+<p align="center">
+  <img src="docs/figures/fr3_trials.gif" width="100%" alt="FR3 trials of X-VLA and pi0.5 at full precision and with the QbD-VLA (W) allocation">
+</p>
+
+<p align="center"><em><b>Real robot.</b> X-VLA and π0.5 on an FR3 arm, on one test layout of the cube-picking task, at
+full precision and with the QbD-VLA (W) allocation selected on the robot.</em></p>
+
+On the robot, the allocation is selected with six development layouts as its only batch, and every configuration is
+then run once on each of 24 test layouts. For X-VLA, QbD-VLA (W) succeeds on 21 test layouts against 19 at full
+precision. For π0.5, the selected allocation passed the development layouts but succeeds on only 11 test layouts against
+20 at full precision. In these failures the gripper closes too high, and the paper retains the result as a failure case.
+
+<p align="center">
+  <img src="docs/figures/robot_examples.jpg" width="100%" alt="Key frames of FR3 trials at full precision, with uniform W4 and with the QbD-VLA (W) allocation">
+</p>
+
+<p align="center"><em>The same test layout with uniform W4 added. Each trial is shown at the approach, at the first
+command to close the gripper, and at its last frame.</em></p>
+
 ## Layout
 
 ```
